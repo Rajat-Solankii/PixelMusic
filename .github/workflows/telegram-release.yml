@@ -1,0 +1,217 @@
+# Posts newly published GitHub Releases to Telegram topic 11091 in chat -1003765325445.
+# Runs ONLY on `release: published` events.
+#
+# Secrets (never hardcoded):
+#   TELEGRAM_BOT_TOKEN  (required) Bot token used to post and upload installers.
+#   TELEGRAM_API_ID     (optional) With TELEGRAM_API_HASH, enables MTProto uploads up to 2 GB.
+#   TELEGRAM_API_HASH   (optional) With TELEGRAM_API_ID, enables MTProto uploads up to 2 GB.
+#   TELEGRAM_CHAT_ID    (optional) Overrides default chat -1003765325445.
+#   TELEGRAM_THREAD_ID  (optional) Overrides default topic 11091.
+name: Release to Telegram
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  telegram:
+    name: Post release to Telegram
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check Telegram secret
+        id: check
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::TELEGRAM_BOT_TOKEN is not set on this repository; skipping Telegram upload."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release installers
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir dist \
+            --pattern '*-Setup.exe' \
+            --pattern '*-portable.zip' \
+            --pattern '*.AppImage' \
+            --pattern '*.tar.gz' \
+            --pattern '*.dmg' \
+            --pattern 'SHA256SUMS.txt'
+          ls -lh dist
+
+      - name: Choose upload mode
+        id: mode
+        if: steps.check.outputs.ready == 'true'
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          if [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ]; then
+            echo "mtproto=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mtproto=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Pyrofork (MTProto)
+        if: steps.check.outputs.ready == 'true' && steps.mode.outputs.mtproto == 'true'
+        run: python3 -m pip install --quiet pyrofork TgCrypto-pyrofork
+
+      - name: Upload release via MTProto (up to 2 GB per file)
+        if: steps.check.outputs.ready == 'true' && steps.mode.outputs.mtproto == 'true'
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '-1003765325445' }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID || '11091' }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python3 - <<'PY'
+          import asyncio
+          import html
+          import os
+          from pathlib import Path
+          from pyrogram import Client
+          from pyrogram.enums import ParseMode
+
+          MAX_UPLOAD = 2000 * 1024 * 1024
+          SUFFIXES = ("-Setup.exe", "-portable.zip", ".AppImage", ".tar.gz", ".dmg")
+
+          def parse_chat_id(raw: str):
+              raw = raw.strip()
+              return int(raw) if raw.lstrip("-").isdigit() else raw
+
+          async def main():
+              chat_id = parse_chat_id(os.environ["TELEGRAM_CHAT_ID"])
+              raw_tid = os.environ.get("TELEGRAM_THREAD_ID", "").strip()
+              thread_id = int(raw_tid) if raw_tid.isdigit() else None
+              tag = os.environ["RELEASE_TAG"]
+              name = os.environ.get("RELEASE_NAME") or f"PixelMusic {tag}"
+              url = os.environ["RELEASE_URL"]
+              body = (os.environ.get("RELEASE_BODY") or "").strip()
+              channel = "Beta (pre-release)" if os.environ.get("IS_PRERELEASE") == "true" else "Stable"
+
+              files = sorted(p for p in Path("dist").iterdir() if p.is_file() and p.name.endswith(SUFFIXES))
+              summary = (
+                  f"🎵 <b>{html.escape(name)}</b>\n"
+                  f"Channel: <b>{channel}</b> · Tag: <code>{html.escape(tag)}</code>\n"
+                  f"Installers: {len(files)}\n"
+              )
+              if body:
+                  trimmed = body[:2500]
+                  summary += f"\n<blockquote>{html.escape(trimmed)}</blockquote>\n"
+              summary += f"\n<a href=\"{html.escape(url)}\">Open GitHub Release</a>"
+
+              async with Client(
+                  name="pixelmusic_release_publisher",
+                  api_id=int(os.environ["TELEGRAM_API_ID"]),
+                  api_hash=os.environ["TELEGRAM_API_HASH"],
+                  bot_token=os.environ["TELEGRAM_BOT_TOKEN"],
+                  in_memory=True,
+                  workers=8,
+                  max_concurrent_transmissions=4,
+                  sleep_threshold=60,
+              ) as app:
+                  await app.send_message(
+                      chat_id=chat_id,
+                      text=summary[:4000],
+                      parse_mode=ParseMode.HTML,
+                      reply_to_message_id=thread_id,
+                      disable_web_page_preview=True,
+                  )
+                  skipped = []
+                  for f in files:
+                      size_mb = f.stat().st_size / (1024 * 1024)
+                      if f.stat().st_size > MAX_UPLOAD:
+                          skipped.append(f"{f.name} ({size_mb:.1f} MB)")
+                          continue
+                      caption = f"{html.escape(f.name)} ({tag} · {channel})"
+                      print(f"Uploading {f.name} ({size_mb:.1f} MB)...", flush=True)
+                      await app.send_document(
+                          chat_id=chat_id,
+                          document=str(f),
+                          file_name=f.name,
+                          caption=caption,
+                          parse_mode=ParseMode.HTML,
+                          reply_to_message_id=thread_id,
+                          force_document=True,
+                      )
+                  if skipped:
+                      msg = "Too large for Telegram:\n" + "\n".join(f"• {html.escape(s)}" for s in skipped)
+                      msg += f"\n<a href=\"{html.escape(url)}\">Open GitHub Release</a>"
+                      await app.send_message(
+                          chat_id=chat_id,
+                          text=msg,
+                          parse_mode=ParseMode.HTML,
+                          reply_to_message_id=thread_id,
+                          disable_web_page_preview=True,
+                      )
+
+          asyncio.run(main())
+          PY
+
+      - name: Upload release via Bot API (files <= 50 MB)
+        if: steps.check.outputs.ready == 'true' && steps.mode.outputs.mtproto != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '-1003765325445' }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID || '11091' }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          API="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
+          LIMIT=$((50 * 1024 * 1024))
+          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="Beta (pre-release)"; else CHANNEL="Stable"; fi
+
+          summary="<b>${RELEASE_NAME:-PixelMusic ${RELEASE_TAG}}</b>
+          Channel: <b>${CHANNEL}</b> · Tag: <code>${RELEASE_TAG}</code>
+          <a href=\"${RELEASE_URL}\">Open GitHub Release</a>"
+
+          args=(--form-string "chat_id=${TELEGRAM_CHAT_ID}" --form-string "parse_mode=HTML" --form-string "disable_web_page_preview=true" --form-string "text=${summary}")
+          [ -n "$TELEGRAM_THREAD_ID" ] && args+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
+          curl -sS --fail-with-body "${API}/sendMessage" "${args[@]}" >/dev/null
+
+          skipped=()
+          for file in dist/*.exe dist/*.zip dist/*.AppImage dist/*.tar.gz dist/*.dmg; do
+            [ -f "$file" ] || continue
+            name="$(basename "$file")"
+            size="$(stat -c %s "$file")"
+            if [ "$size" -gt "$LIMIT" ]; then
+              skipped+=("$name ($((size / 1024 / 1024)) MB)")
+              continue
+            fi
+            echo "Uploading $name ($((size / 1024 / 1024)) MB)..."
+            args=(--form-string "chat_id=${TELEGRAM_CHAT_ID}" --form-string "caption=${name} (${RELEASE_TAG} · ${CHANNEL})" -F "document=@${file}")
+            [ -n "$TELEGRAM_THREAD_ID" ] && args+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
+            curl -sS --fail-with-body --retry 2 --max-time 600 "${API}/sendDocument" "${args[@]}" >/dev/null
+          done
+
+          if [ "${#skipped[@]}" -gt 0 ]; then
+            list="$(printf '• %s\n' "${skipped[@]}")"
+            note="Too large for Bot API (> 50 MB); download from GitHub:
+          ${list}
+          <a href=\"${RELEASE_URL}\">Open GitHub Release</a>"
+            args=(--form-string "chat_id=${TELEGRAM_CHAT_ID}" --form-string "parse_mode=HTML" --form-string "text=${note}")
+            [ -n "$TELEGRAM_THREAD_ID" ] && args+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
+            curl -sS --fail-with-body "${API}/sendMessage" "${args[@]}" >/dev/null
+          fi
