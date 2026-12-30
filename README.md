@@ -31,7 +31,7 @@ files. The app checks this repository for updates.
 | Windows 10 1809+ (x64), installer | `PixelMusic-<version>-Setup.exe` |
 | Windows 10 1809+ (x64), portable | `PixelMusic-<version>-windows-x64-portable.zip` |
 
-Version 1.0.0 is a **beta**. In the app, Settings → About → Updates → channel *Beta* offers new beta builds as they come.
+Current version: **v1.5.0**. Releases are published automatically when `version` changes in `Cargo.toml`.
 
 ## Features
 
