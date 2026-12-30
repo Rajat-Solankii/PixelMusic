@@ -34,7 +34,7 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download release installers
+      - name: Download release installers and checksums
         if: steps.check.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,6 +51,83 @@ jobs:
             --pattern '*.dmg' \
             --pattern 'SHA256SUMS.txt'
           ls -lh dist
+
+      - name: Build release summary message
+        if: steps.check.outputs.ready == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_AUTHOR: ${{ github.event.release.author.login }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          from pathlib import Path
+
+          MAX_CHARS = 4000
+          SUFFIXES = ("-Setup.exe", "-portable.zip", ".AppImage", ".tar.gz", ".dmg")
+          HINTS = [
+              ("-Setup.exe", "<b>Setup.exe:</b> Windows installer (recommended)"),
+              ("-portable.zip", "<b>portable.zip:</b> Windows, no install"),
+              ("x86_64.AppImage", "<b>x86_64 AppImage:</b> Linux PCs"),
+              ("aarch64.AppImage", "<b>aarch64 AppImage:</b> Linux on ARM"),
+              (".tar.gz", "<b>tar.gz:</b> Linux, unpack and run"),
+              ("arm64.dmg", "<b>arm64 dmg:</b> Apple silicon Macs"),
+              ("x86_64.dmg", "<b>x86_64 dmg:</b> Intel Macs"),
+          ]
+
+          tag = os.environ["RELEASE_TAG"]
+          name = os.environ.get("RELEASE_NAME") or f"PixelMusic {tag}"
+          url = os.environ["RELEASE_URL"]
+          author = os.environ.get("RELEASE_AUTHOR") or "GitHub Actions"
+          published = (os.environ.get("PUBLISHED_AT") or "").replace("T", " ").rstrip("Z")
+          body = (os.environ.get("RELEASE_BODY") or "").strip()
+          channel = "Beta (pre-release)" if os.environ.get("IS_PRERELEASE") == "true" else "Stable"
+
+          files = sorted(p for p in Path("dist").iterdir() if p.is_file() and p.name.endswith(SUFFIXES))
+          names = [p.name for p in files]
+          sizes = "\n".join(
+              f"• <code>{html.escape(p.name)}</code> ({p.stat().st_size / (1024 * 1024):.1f} MB)"
+              for p in files
+          )
+          hints = [hint for marker, hint in HINTS if any(marker in n for n in names)]
+
+          has_sums = Path("dist/SHA256SUMS.txt").is_file()
+          sums_note = "\n✅ <code>SHA256SUMS.txt</code> attached on GitHub for verification." if has_sums else ""
+
+          meta_lines = [
+              f"Channel: <b>{channel}</b> · Tag: <code>{html.escape(tag)}</code>",
+              f"Published by: {html.escape(author)}",
+          ]
+          if published:
+              meta_lines.append(f"Date: <code>{html.escape(published)} UTC</code>")
+          meta_lines.append(f"Files: {len(files)}")
+
+          header = f"🎵 <b>{html.escape(name)}</b> 🎵\n\n" + "\n".join(meta_lines)
+
+          footer = ""
+          if sizes:
+              footer += f"\n\n📦 <b>Packages:</b>\n{sizes}"
+          if hints:
+              footer += "\n\n💡 <b>Which file to download?</b>\n<blockquote>" + "\n".join(hints) + "</blockquote>"
+          footer += f"{sums_note}\n\n🔗 <a href=\"{html.escape(url)}\">Open GitHub Release</a>"
+
+          notes_block = ""
+          if body:
+              budget = max(200, MAX_CHARS - len(header) - len(footer) - 64)
+              escaped = html.escape(body)
+              if len(escaped) > budget:
+                  escaped = escaped[:budget].rsplit("\n", 1)[0] + "\n…"
+              notes_block = f"\n\n📝 <b>Release notes:</b>\n<blockquote>{escaped}</blockquote>"
+
+          summary = f"{header}{notes_block}{footer}"[:MAX_CHARS]
+          Path("summary.html").write_text(summary, encoding="utf-8")
+          print(summary)
+          PY
 
       - name: Choose upload mode
         id: mode
@@ -78,9 +155,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '-1003765325445' }}
           TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID || '11091' }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_NAME: ${{ github.event.release.name }}
           RELEASE_URL: ${{ github.event.release.html_url }}
-          RELEASE_BODY: ${{ github.event.release.body }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           python3 - <<'PY'
@@ -103,22 +178,11 @@ jobs:
               raw_tid = os.environ.get("TELEGRAM_THREAD_ID", "").strip()
               thread_id = int(raw_tid) if raw_tid.isdigit() else None
               tag = os.environ["RELEASE_TAG"]
-              name = os.environ.get("RELEASE_NAME") or f"PixelMusic {tag}"
               url = os.environ["RELEASE_URL"]
-              body = (os.environ.get("RELEASE_BODY") or "").strip()
               channel = "Beta (pre-release)" if os.environ.get("IS_PRERELEASE") == "true" else "Stable"
+              summary = Path("summary.html").read_text(encoding="utf-8")
 
               files = sorted(p for p in Path("dist").iterdir() if p.is_file() and p.name.endswith(SUFFIXES))
-              summary = (
-                  f"🎵 <b>{html.escape(name)}</b>\n"
-                  f"Channel: <b>{channel}</b> · Tag: <code>{html.escape(tag)}</code>\n"
-                  f"Installers: {len(files)}\n"
-              )
-              if body:
-                  trimmed = body[:2500]
-                  summary += f"\n<blockquote>{html.escape(trimmed)}</blockquote>\n"
-              summary += f"\n<a href=\"{html.escape(url)}\">Open GitHub Release</a>"
-
               async with Client(
                   name="pixelmusic_release_publisher",
                   api_id=int(os.environ["TELEGRAM_API_ID"]),
@@ -131,7 +195,7 @@ jobs:
               ) as app:
                   await app.send_message(
                       chat_id=chat_id,
-                      text=summary[:4000],
+                      text=summary,
                       parse_mode=ParseMode.HTML,
                       reply_to_message_id=thread_id,
                       disable_web_page_preview=True,
@@ -142,7 +206,7 @@ jobs:
                       if f.stat().st_size > MAX_UPLOAD:
                           skipped.append(f"{f.name} ({size_mb:.1f} MB)")
                           continue
-                      caption = f"{html.escape(f.name)} ({tag} · {channel})"
+                      caption = f"{html.escape(f.name)} ({html.escape(tag)} · {channel})"
                       print(f"Uploading {f.name} ({size_mb:.1f} MB)...", flush=True)
                       await app.send_document(
                           chat_id=chat_id,
@@ -174,7 +238,6 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || '-1003765325445' }}
           TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID || '11091' }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_NAME: ${{ github.event.release.name }}
           RELEASE_URL: ${{ github.event.release.html_url }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
@@ -183,10 +246,7 @@ jobs:
           LIMIT=$((50 * 1024 * 1024))
           if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="Beta (pre-release)"; else CHANNEL="Stable"; fi
 
-          summary="<b>${RELEASE_NAME:-PixelMusic ${RELEASE_TAG}}</b>
-          Channel: <b>${CHANNEL}</b> · Tag: <code>${RELEASE_TAG}</code>
-          <a href=\"${RELEASE_URL}\">Open GitHub Release</a>"
-
+          summary="$(cat summary.html)"
           args=(--form-string "chat_id=${TELEGRAM_CHAT_ID}" --form-string "parse_mode=HTML" --form-string "disable_web_page_preview=true" --form-string "text=${summary}")
           [ -n "$TELEGRAM_THREAD_ID" ] && args+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
           curl -sS --fail-with-body "${API}/sendMessage" "${args[@]}" >/dev/null
@@ -208,9 +268,7 @@ jobs:
 
           if [ "${#skipped[@]}" -gt 0 ]; then
             list="$(printf '• %s\n' "${skipped[@]}")"
-            note="Too large for Bot API (> 50 MB); download from GitHub:
-          ${list}
-          <a href=\"${RELEASE_URL}\">Open GitHub Release</a>"
+            note="Too large for Bot API (> 50 MB); download from GitHub:"$'\n'"${list}"$'\n'"<a href=\"${RELEASE_URL}\">Open GitHub Release</a>"
             args=(--form-string "chat_id=${TELEGRAM_CHAT_ID}" --form-string "parse_mode=HTML" --form-string "text=${note}")
             [ -n "$TELEGRAM_THREAD_ID" ] && args+=(--form-string "message_thread_id=${TELEGRAM_THREAD_ID}")
             curl -sS --fail-with-body "${API}/sendMessage" "${args[@]}" >/dev/null
